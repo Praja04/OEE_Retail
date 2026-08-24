@@ -32,7 +32,7 @@ async function initializeAllTables(machines = []) {
           \`id\` INT AUTO_INCREMENT PRIMARY KEY,
           \`${oeeField}\` INT NOT NULL COMMENT 'Jumlah menit mesin hidup per jam',
           \`${productField}\` INT NOT NULL COMMENT 'Total counter produk terkemas',
-          \`jam\` VARCHAR(10) NOT NULL COMMENT 'Format jam (misal 06.00)',
+          \`jam\` VARCHAR(25) NOT NULL COMMENT 'Format jam (misal 14.00-15.00)',
           \`status\` VARCHAR(100) DEFAULT 'NORMAL' COMMENT 'Status log jam (NORMAL, MESIN OFF, TIDAK ADA DATA, GAGAL RESET, dll)',
           \`downtime\` INT DEFAULT 0 COMMENT 'Jumlah menit mesin mati dalam jam (60 - uptime)',
           \`machine_ts\` DATETIME NOT NULL COMMENT 'Timestamp jam pas (YYYY-MM-DD HH:00:00)',
@@ -48,6 +48,12 @@ async function initializeAllTables(machines = []) {
         await connection.query(`ALTER TABLE \`${tableName}\` ADD UNIQUE INDEX \`idx_unique_hour\` (\`machine_ts\`)`);
       } catch (idxErr) {
         // Ignore if index already exists
+      }
+
+      try {
+        await connection.query(`ALTER TABLE \`${tableName}\` MODIFY COLUMN \`jam\` VARCHAR(25) NOT NULL COMMENT 'Format jam (misal 14.00-15.00)'`);
+      } catch (jamErr) {
+        // Ignore error
       }
 
       try {
