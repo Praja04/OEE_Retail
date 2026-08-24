@@ -75,6 +75,14 @@ class MachineManager {
         lastReceivedAt: new Date()
       };
 
+      // Track live downtime events in separate downtime_events table
+      if (newOee !== null) {
+        const downtimeTracker = require('./downtimeTracker');
+        downtimeTracker.processTelemetry(machineConfig, newOee, state.lastKnownData.lastReceivedAt).catch(err => {
+          console.error(`[STATE] Error processing downtime tracker for ${machineConfig.id}:`, err.message);
+        });
+      }
+
       // Trigger early save & reset if STOP_SHIFT == 1 is newly detected
       if (newStop === 1 && prevStop !== 1) {
         const { processMachineStopShift } = require('./hourlyScheduler');
@@ -101,6 +109,8 @@ class MachineManager {
     if (state) {
       state.peakOeeThisHour = 0;
       state.peakProductThisHour = 0;
+      const downtimeTracker = require('./downtimeTracker');
+      downtimeTracker.resetState(machineId);
     }
   }
 }

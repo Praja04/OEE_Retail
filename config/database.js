@@ -33,6 +33,8 @@ async function initializeAllTables(machines = []) {
           \`${oeeField}\` INT NOT NULL COMMENT 'Jumlah menit mesin hidup per jam',
           \`${productField}\` INT NOT NULL COMMENT 'Total counter produk terkemas',
           \`jam\` VARCHAR(10) NOT NULL COMMENT 'Format jam (misal 06.00)',
+          \`status\` VARCHAR(100) DEFAULT 'NORMAL' COMMENT 'Status log jam (NORMAL, MESIN OFF, TIDAK ADA DATA, GAGAL RESET, dll)',
+          \`downtime\` INT DEFAULT 0 COMMENT 'Jumlah menit mesin mati dalam jam (60 - uptime)',
           \`machine_ts\` DATETIME NOT NULL COMMENT 'Timestamp jam pas (YYYY-MM-DD HH:00:00)',
           \`saved_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           \`is_stop_shift\` TINYINT DEFAULT 0 COMMENT '1 = Disimpan lebih awal karena STOP_SHIFT',
@@ -54,8 +56,38 @@ async function initializeAllTables(machines = []) {
         // Ignore if column already exists
       }
 
+      try {
+        await connection.query(`ALTER TABLE \`${tableName}\` ADD COLUMN \`status\` VARCHAR(100) DEFAULT 'NORMAL' COMMENT 'Status log jam (NORMAL, MESIN OFF, TIDAK ADA DATA, GAGAL RESET, dll)'`);
+      } catch (statusErr) {
+        // Ignore if column already exists
+      }
+
+      try {
+        await connection.query(`ALTER TABLE \`${tableName}\` ADD COLUMN \`downtime\` INT DEFAULT 0 COMMENT 'Jumlah menit mesin mati dalam jam (60 - uptime)'`);
+      } catch (dtErr) {
+        // Ignore if column already exists
+      }
+
       console.log(`[DB] Table '${tableName}' verified/created for Machine ${id}.`);
     }
+
+    // Initialize downtime_events table
+    const createDowntimeEventsTable = `
+      CREATE TABLE IF NOT EXISTS \`downtime_events\` (
+        \`id\` INT AUTO_INCREMENT PRIMARY KEY,
+        \`machine_id\` VARCHAR(20) NOT NULL COMMENT 'ID mesin (misal D1, D10)',
+        \`start_time\` DATETIME NOT NULL COMMENT 'Waktu mulai downtime',
+        \`end_time\` DATETIME NULL COMMENT 'Waktu selesai downtime',
+        \`duration_minutes\` INT DEFAULT 0 COMMENT 'Durasi downtime dalam menit',
+        \`jam_start\` VARCHAR(10) NOT NULL COMMENT 'Jam mulai (misal 13.06)',
+        \`status\` VARCHAR(50) DEFAULT 'ONGOING' COMMENT 'Status: ONGOING / COMPLETED',
+        \`created_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        \`updated_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX \`idx_machine_date\` (\`machine_id\`, \`start_time\`)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    `;
+    await connection.query(createDowntimeEventsTable);
+    console.log(`[DB] Table 'downtime_events' verified/created.`);
 
     connection.release();
   } catch (error) {

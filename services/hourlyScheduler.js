@@ -31,12 +31,15 @@ function getWibDateDetails(date = new Date()) {
   const min = getPart('minute');
   const sec = getPart('second');
 
-  const jamLabel = `${hh}.00`;
+  const hhInt = parseInt(hh, 10);
+  const prevHhInt = (hhInt + 23) % 24;
+  const prevHh = String(prevHhInt).padStart(2, '0');
+  const jamLabel = `${prevHh}.00-${hh}.00`;
   const mysqlDatetime = `${yyyy}-${mm}-${dd} ${hh}:00:00`;
   const displayString = `${yyyy}-${mm}-${dd} ${hh}:${min}:${sec} WIB`;
 
   return {
-    yyyy, mm, dd, hh: parseInt(hh, 10), min: parseInt(min, 10), sec: parseInt(sec, 10),
+    yyyy, mm, dd, hh: hhInt, min: parseInt(min, 10), sec: parseInt(sec, 10),
     jamLabel, mysqlDatetime, displayString
   };
 }
@@ -76,17 +79,22 @@ async function processMachineHourly(machineConfig) {
   }
   if (productToSave === null) productToSave = 0;
 
-  if (oeeToSave === null || oeeToSave === 0) {
-    console.warn(`[FLOW] [${machineConfig.id}] OEE minute is 0 (Idle / Shutdown). Skipping DB save & reset.`);
-    state.lastProcessedHourTimestamp = wibTarget.mysqlDatetime;
-    machineManager.resetPeakTrackers(machineConfig.id);
-    return;
+  // Determine log status reason
+  let logStatus = 'NORMAL';
+  const lastRx = state.lastKnownData.lastReceivedAt;
+  const isDataStale = !lastRx || ((serverNow.getTime() - lastRx.getTime()) > 15 * 60 * 1000);
+
+  if (isDataStale && (oeeToSave === null || oeeToSave === 0)) {
+    logStatus = 'TIDAK ADA DATA';
+    oeeToSave = 0;
+  } else if (oeeToSave === null || oeeToSave === 0) {
+    logStatus = 'MESIN OFF';
+    oeeToSave = 0;
   }
 
   let connection;
   try {
     connection = await pool.getConnection();
-    await connection.beginTransaction();
 
     // Check existing record
     const [existingRows] = await connection.query(
@@ -96,21 +104,47 @@ async function processMachineHourly(machineConfig) {
 
     if (existingRows.length > 0) {
       console.warn(`[FLOW] [${machineConfig.id}] Record for ${wibTarget.mysqlDatetime} already exists in DB. Skipping.`);
-      await connection.rollback();
       state.lastProcessedHourTimestamp = wibTarget.mysqlDatetime;
       return;
     }
 
+    // Calculate downtime for the hour (60 - uptime)
+    const downtimeToSave = Math.max(0, 60 - (oeeToSave || 0));
+
+    // If machine was OFF or no data, save record immediately with status reason
+    if (logStatus === 'MESIN OFF' || logStatus === 'TIDAK ADA DATA') {
+      const insertQuery = `
+        INSERT INTO \`${machineConfig.tableName}\` (\`${machineConfig.oeeField}\`, \`${machineConfig.productField}\`, jam, status, downtime, machine_ts)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `;
+      const [insertResult] = await connection.query(insertQuery, [
+        0,
+        productToSave,
+        wibTarget.jamLabel,
+        logStatus,
+        60,
+        wibTarget.mysqlDatetime
+      ]);
+      console.warn(`[FLOW] [${machineConfig.id}] Saved hourly log (ID ${insertResult.insertId}) for ${wibTarget.jamLabel} with status '${logStatus}' & downtime 60 min.`);
+      state.lastProcessedHourTimestamp = wibTarget.mysqlDatetime;
+      machineManager.resetPeakTrackers(machineConfig.id);
+      return;
+    }
+
+    await connection.beginTransaction();
+
     // STEP 1: SIMPAN DULU IN TRANSACTION
     const insertQuery = `
-      INSERT INTO \`${machineConfig.tableName}\` (\`${machineConfig.oeeField}\`, \`${machineConfig.productField}\`, jam, machine_ts)
-      VALUES (?, ?, ?, ?)
+      INSERT INTO \`${machineConfig.tableName}\` (\`${machineConfig.oeeField}\`, \`${machineConfig.productField}\`, jam, status, downtime, machine_ts)
+      VALUES (?, ?, ?, ?, ?, ?)
     `;
 
     console.log(`[FLOW] [${machineConfig.id}] STEP 1 (SIMPAN DULU): Staging data in DB transaction:`, {
       [machineConfig.oeeField]: oeeToSave,
       [machineConfig.productField]: productToSave,
       jam: wibTarget.jamLabel,
+      status: logStatus,
+      downtime: downtimeToSave,
       machine_ts: wibTarget.mysqlDatetime
     });
 
@@ -118,6 +152,8 @@ async function processMachineHourly(machineConfig) {
       oeeToSave,
       productToSave,
       wibTarget.jamLabel,
+      logStatus,
+      downtimeToSave,
       wibTarget.mysqlDatetime
     ]);
 
@@ -127,8 +163,13 @@ async function processMachineHourly(machineConfig) {
 
     if (!resetResult || !resetResult.success) {
       console.warn(`[FLOW] [${machineConfig.id}] STEP 2A FAILED (LEVEL 1): Reset pulse delivery failed.`);
-      await connection.rollback();
-      console.warn(`[FLOW] [${machineConfig.id}] ROLLBACK EXECUTED: DB save cancelled.`);
+      await connection.query(
+        `UPDATE \`${machineConfig.tableName}\` SET status = 'GAGAL RESET PULSE' WHERE id = ?`,
+        [insertResult.insertId]
+      );
+      await connection.commit();
+      state.lastProcessedHourTimestamp = wibTarget.mysqlDatetime;
+      console.warn(`[FLOW] [${machineConfig.id}] DB COMMITTED with status 'GAGAL RESET PULSE' (ID: ${insertResult.insertId}).`);
       return;
     }
 
@@ -138,8 +179,13 @@ async function processMachineHourly(machineConfig) {
 
     if (!hwCheck.success) {
       console.warn(`[FLOW] [${machineConfig.id}] STEP 2B FAILED (LEVEL 2): PLC counter reset not confirmed.`);
-      await connection.rollback();
-      console.warn(`[FLOW] [${machineConfig.id}] ROLLBACK EXECUTED: DB save cancelled.`);
+      await connection.query(
+        `UPDATE \`${machineConfig.tableName}\` SET status = 'GAGAL RESET PLC' WHERE id = ?`,
+        [insertResult.insertId]
+      );
+      await connection.commit();
+      state.lastProcessedHourTimestamp = wibTarget.mysqlDatetime;
+      console.warn(`[FLOW] [${machineConfig.id}] DB COMMITTED with status 'GAGAL RESET PLC' (ID: ${insertResult.insertId}).`);
       return;
     }
 
@@ -148,10 +194,31 @@ async function processMachineHourly(machineConfig) {
     state.lastProcessedHourTimestamp = wibTarget.mysqlDatetime;
     machineManager.resetPeakTrackers(machineConfig.id);
 
-    console.log(`[FLOW] [${machineConfig.id}] STEP 3 (SUCCESS): DB Transaction COMMITTED! Data saved permanently (ID: ${insertResult.insertId}).`);
+    console.log(`[FLOW] [${machineConfig.id}] STEP 3 (SUCCESS): DB Transaction COMMITTED! Data saved permanently (ID: ${insertResult.insertId}, Status: NORMAL).`);
 
   } catch (err) {
-    if (connection) await connection.rollback();
+    if (connection) {
+      try {
+        await connection.rollback();
+        // Emergency log insertion so hour is recorded with error reason
+        const emergencyInsert = `
+          INSERT INTO \`${machineConfig.tableName}\` (\`${machineConfig.oeeField}\`, \`${machineConfig.productField}\`, jam, status, downtime, machine_ts)
+          VALUES (?, ?, ?, ?, ?, ?)
+          ON DUPLICATE KEY UPDATE status = VALUES(status)
+        `;
+        await connection.query(emergencyInsert, [
+          oeeToSave || 0,
+          productToSave || 0,
+          wibTarget.jamLabel,
+          `ERROR: ${err.message.substring(0, 50)}`,
+          Math.max(0, 60 - (oeeToSave || 0)),
+          wibTarget.mysqlDatetime
+        ]);
+        state.lastProcessedHourTimestamp = wibTarget.mysqlDatetime;
+      } catch (e) {
+        console.error(`[FLOW] [${machineConfig.id}] Emergency log failed:`, e.message);
+      }
+    }
     console.error(`[FLOW] [${machineConfig.id}] Hourly process error:`, err.message);
   } finally {
     if (connection) connection.release();
@@ -219,13 +286,7 @@ async function processMachineStopShift(machineConfig) {
     productToSave = state.peakProductThisHour;
   }
   if (productToSave === null) productToSave = 0;
-
-  if (oeeToSave === null || oeeToSave === 0) {
-    console.warn(`[STOP_SHIFT] [${machineConfig.id}] OEE minute is 0. Skipping DB save & reset.`);
-    state.lastProcessedHourTimestamp = wibTarget.mysqlDatetime;
-    machineManager.resetPeakTrackers(machineConfig.id);
-    return;
-  }
+  if (oeeToSave === null) oeeToSave = 0;
 
   let connection;
   try {
@@ -244,15 +305,19 @@ async function processMachineStopShift(machineConfig) {
       return;
     }
 
+    const stopShiftDowntime = Math.max(0, 60 - (oeeToSave || 0));
+
     const insertQuery = `
-      INSERT INTO \`${machineConfig.tableName}\` (\`${machineConfig.oeeField}\`, \`${machineConfig.productField}\`, jam, machine_ts, is_stop_shift)
-      VALUES (?, ?, ?, ?, 1)
+      INSERT INTO \`${machineConfig.tableName}\` (\`${machineConfig.oeeField}\`, \`${machineConfig.productField}\`, jam, status, downtime, machine_ts, is_stop_shift)
+      VALUES (?, ?, ?, ?, ?, ?, 1)
     `;
 
-    console.log(`[STOP_SHIFT] [${machineConfig.id}] Staging early data (is_stop_shift = 1):`, {
+    console.log(`[STOP_SHIFT] [${machineConfig.id}] Staging early data (status = 'STOP SHIFT'):`, {
       [machineConfig.oeeField]: oeeToSave,
       [machineConfig.productField]: productToSave,
       jam: wibTarget.jamLabel,
+      status: 'STOP SHIFT',
+      downtime: stopShiftDowntime,
       machine_ts: wibTarget.mysqlDatetime
     });
 
@@ -260,6 +325,8 @@ async function processMachineStopShift(machineConfig) {
       oeeToSave,
       productToSave,
       wibTarget.jamLabel,
+      'STOP SHIFT',
+      stopShiftDowntime,
       wibTarget.mysqlDatetime
     ]);
 
@@ -268,7 +335,12 @@ async function processMachineStopShift(machineConfig) {
 
     if (!resetResult || !resetResult.success) {
       console.warn(`[STOP_SHIFT] [${machineConfig.id}] Reset pulse delivery failed.`);
-      await connection.rollback();
+      await connection.query(
+        `UPDATE \`${machineConfig.tableName}\` SET status = 'STOP SHIFT (GAGAL RESET PULSE)' WHERE id = ?`,
+        [insertResult.insertId]
+      );
+      await connection.commit();
+      state.lastProcessedHourTimestamp = wibTarget.mysqlDatetime;
       return;
     }
 
@@ -277,7 +349,12 @@ async function processMachineStopShift(machineConfig) {
 
     if (!hwCheck.success) {
       console.warn(`[STOP_SHIFT] [${machineConfig.id}] PLC counter reset not confirmed.`);
-      await connection.rollback();
+      await connection.query(
+        `UPDATE \`${machineConfig.tableName}\` SET status = 'STOP SHIFT (GAGAL RESET PLC)' WHERE id = ?`,
+        [insertResult.insertId]
+      );
+      await connection.commit();
+      state.lastProcessedHourTimestamp = wibTarget.mysqlDatetime;
       return;
     }
 
