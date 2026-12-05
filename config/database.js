@@ -95,6 +95,52 @@ async function initializeAllTables(machines = []) {
     await connection.query(createDowntimeEventsTable);
     console.log(`[DB] Table 'downtime_events' verified/created.`);
 
+    // Initialize downtime_hmi table (for DT_D<n> HMI operator downtime tracking)
+    const createDowntimeHmiTable = `
+      CREATE TABLE IF NOT EXISTS \`downtime_hmi\` (
+        \`id\` INT AUTO_INCREMENT PRIMARY KEY,
+        \`machine_id\` VARCHAR(20) NOT NULL COMMENT 'ID mesin (misal D1, D2, D10)',
+        \`reason\` VARCHAR(255) NULL COMMENT 'Jenis downtime yang dipilih di HMI',
+        \`off_engine\` TINYINT(1) DEFAULT 0 COMMENT '1 = Off Engine / Engine Breakdown aktif',
+        \`start_time\` DATETIME NOT NULL COMMENT 'Waktu mulai PBDowntime = true (WIB, presisi detik)',
+        \`end_time\` DATETIME NULL COMMENT 'Waktu selesai PBDowntime = false (WIB, presisi detik)',
+        \`plc_duration_minutes\` INT DEFAULT 0 COMMENT 'Durasi dari TimeDT PLC (menit)',
+        \`actual_duration_seconds\` INT DEFAULT 0 COMMENT 'Durasi aktual start_time ke end_time (detik)',
+        \`status\` VARCHAR(30) DEFAULT 'ONGOING' COMMENT 'Status: ONGOING / COMPLETED',
+        \`created_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        \`updated_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX \`idx_hmi_machine_start\` (\`machine_id\`, \`start_time\`)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    `;
+    await connection.query(createDowntimeHmiTable);
+    console.log(`[DB] Table 'downtime_hmi' verified/created.`);
+
+    // Initialize running_hours table (for RH_D<n> daily snapshot at 08:00 WIB)
+    const createRunningHoursTable = `
+      CREATE TABLE IF NOT EXISTS \`running_hours\` (
+        \`id\` INT AUTO_INCREMENT PRIMARY KEY,
+        \`machine_id\` VARCHAR(20) NOT NULL COMMENT 'ID mesin (misal D1, D2, D10)',
+        \`log_date\` DATE NOT NULL COMMENT 'Tanggal pencatatan harian (YYYY-MM-DD WIB)',
+        \`h_rh\` INT DEFAULT 0 COMMENT 'Running hours utama (jam)',
+        \`m_rh\` INT DEFAULT 0 COMMENT 'Running hours utama (menit)',
+        \`h_rh1\` INT NULL COMMENT 'H_RH1 (jam)',
+        \`m_rh1\` INT NULL COMMENT 'M_RH1 (menit)',
+        \`h_rh2\` INT NULL COMMENT 'H_RH2 (jam)',
+        \`m_rh2\` INT NULL COMMENT 'M_RH2 (menit)',
+        \`h_rh3\` INT NULL COMMENT 'H_RH3 (jam)',
+        \`m_rh3\` INT NULL COMMENT 'M_RH3 (menit)',
+        \`h_rh4\` INT NULL COMMENT 'H_RH4 (jam)',
+        \`m_rh4\` INT NULL COMMENT 'M_RH4 (menit)',
+        \`total_hours\` DECIMAL(12, 2) DEFAULT 0.00 COMMENT 'Total jam desimal (h_rh + m_rh/60)',
+        \`status\` VARCHAR(50) DEFAULT 'NORMAL' COMMENT 'Status: NORMAL / TIDAK ADA DATA',
+        \`machine_ts\` DATETIME NULL COMMENT 'Waktu terakhir data RH diterima (WIB)',
+        \`saved_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY \`idx_unique_machine_date\` (\`machine_id\`, \`log_date\`)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    `;
+    await connection.query(createRunningHoursTable);
+    console.log(`[DB] Table 'running_hours' verified/created.`);
+
     connection.release();
   } catch (error) {
     console.error('[DB] Database initialization failed:', error.message);

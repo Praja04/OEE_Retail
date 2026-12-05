@@ -1,6 +1,8 @@
 const { getActiveMachines } = require('./config/machines');
 const { initializeAllTables } = require('./config/database');
 const machineManager = require('./services/machineManager');
+const hmiDowntimeTracker = require('./services/hmiDowntimeTracker');
+const runningHoursService = require('./services/runningHoursService');
 const { connectMqtt } = require('./services/mqttService');
 const { scheduleHourlyLoop } = require('./services/hourlyScheduler');
 require('dotenv').config();
@@ -25,14 +27,17 @@ async function startDaemon() {
     console.warn('[SYSTEM] Database initialization warning:', error.message);
   }
 
-  // 2. Initialize In-Memory State Manager
+  // 2. Initialize In-Memory State Managers
   machineManager.initMachines(activeMachines);
+  hmiDowntimeTracker.initMachines(activeMachines);
+  runningHoursService.initMachines(activeMachines);
 
-  // 3. Connect to MQTT Broker & Subscribe to all machine topics
+  // 3. Connect to MQTT Broker & Subscribe to all machine topics (OEE, DT, RH)
   connectMqtt(activeMachines);
 
-  // 4. Start WIB Hourly Scheduler Loop
+  // 4. Start WIB Hourly Scheduler Loop (OEE) & Daily 08:00 WIB Scheduler (RH)
   scheduleHourlyLoop(activeMachines);
+  runningHoursService.scheduleDailyRunningHours(activeMachines);
 }
 
 startDaemon().catch(err => {

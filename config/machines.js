@@ -11,6 +11,8 @@ function getMachineConfig(machineId) {
     id: cleanId,
     topicSub: process.env[`MQTT_TOPIC_SUB_${cleanId}`] || `OEE_${cleanId}`,
     topicPub: process.env[`MQTT_TOPIC_PUB_${cleanId}`] || `RST_${cleanId}`,
+    topicDt: process.env[`MQTT_TOPIC_DT_${cleanId}`] || `DT_${cleanId}`,
+    topicRh: process.env[`MQTT_TOPIC_RH_${cleanId}`] || `RH_${cleanId}`,
     tableName: process.env[`DB_TABLE_${cleanId}`] || `oee_${cleanLower}`,
     oeeField: `oee_${cleanLower}`,
     productField: `ct_product${cleanLower}`,

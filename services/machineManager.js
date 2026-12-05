@@ -44,8 +44,13 @@ class MachineManager {
         newOee = Array.isArray(rawOee) ? (parseInt(rawOee[0]) || 0) : (parseInt(rawOee) || 0);
       }
 
-      // Extract CT Product counter value (supports array [ 10402 ] or integer)
-      const rawProduct = d?.[`CT_PRODUCT${machineConfig.id}`] ?? d?.[machineConfig.productField] ?? d?.[`CT_PRODUCT${machineConfig.id.toUpperCase()}`];
+      // Extract CT Product counter value (supports array [ 10402 ] or integer, including PLC typo CT_PROUDCT)
+      const rawProduct =
+        d?.[`CT_PRODUCT${machineConfig.id}`] ??
+        d?.[`CT_PROUDCT${machineConfig.id}`] ??
+        d?.[machineConfig.productField] ??
+        d?.[`CT_PRODUCT${machineConfig.id.toUpperCase()}`] ??
+        d?.[`CT_PROUDCT${machineConfig.id.toUpperCase()}`];
       let newProduct = state.lastKnownData.product;
       if (rawProduct !== undefined && rawProduct !== null) {
         newProduct = Array.isArray(rawProduct) ? (parseInt(rawProduct[0]) || 0) : (parseInt(rawProduct) || 0);

@@ -1,5 +1,7 @@
 const mqtt = require('mqtt');
 const machineManager = require('./machineManager');
+const hmiDowntimeTracker = require('./hmiDowntimeTracker');
+const runningHoursService = require('./runningHoursService');
 require('dotenv').config();
 
 const brokerUrl = process.env.MQTT_BROKER || 'mqtt://10.11.11.200';
@@ -20,12 +22,15 @@ function connectMqtt(machines = []) {
     console.log('[MQTT] Connected to broker successfully.');
 
     machines.forEach(machine => {
-      client.subscribe(machine.topicSub, (err) => {
-        if (err) {
-          console.error(`[MQTT] [${machine.id}] Failed to subscribe to topic '${machine.topicSub}':`, err.message);
-        } else {
-          console.log(`[MQTT] [${machine.id}] Subscribed to topic: '${machine.topicSub}'`);
-        }
+      const topicsToSubscribe = [machine.topicSub, machine.topicDt, machine.topicRh].filter(Boolean);
+      topicsToSubscribe.forEach(topic => {
+        client.subscribe(topic, (err) => {
+          if (err) {
+            console.error(`[MQTT] [${machine.id}] Failed to subscribe to topic '${topic}':`, err.message);
+          } else {
+            console.log(`[MQTT] [${machine.id}] Subscribed to topic: '${topic}'`);
+          }
+        });
       });
     });
   });
@@ -37,6 +42,10 @@ function connectMqtt(machines = []) {
       machines.forEach(machine => {
         if (topic === machine.topicSub) {
           machineManager.updateTelemetry(machine, payload);
+        } else if (topic === machine.topicDt) {
+          hmiDowntimeTracker.processMessage(machine, payload);
+        } else if (topic === machine.topicRh) {
+          runningHoursService.updateRunningHours(machine, payload);
         }
       });
     } catch (e) {
