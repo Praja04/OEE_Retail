@@ -101,9 +101,12 @@ class HmiDowntimeTracker {
     }
 
     const { pbDowntime, timeDt, offEngine, reason } = parsed;
+    // Trigger downtime hanya ketika minimal 1 jenis downtime di HMI aktif (true),
+    // karena PBDowntime di PLC bisa tetap true saat mesin standby/idle.
+    const isDowntimeActive = Boolean(reason);
 
-    if (pbDowntime && !state.activeEvent) {
-      // Transition: false -> true (Operator pressed DOWNTIME ON)
+    if (isDowntimeActive && !state.activeEvent) {
+      // Transition: tidak ada jenis downtime -> ada jenis downtime aktif (ON)
       const startMysql = formatWibDatetime(receivedAt);
 
       const [res] = await pool.query(
@@ -120,38 +123,61 @@ class HmiDowntimeTracker {
         plcDurationMinutes: timeDt
       };
 
-      console.log(`[HMI-DT] [${machineId}] Downtime ON at ${startMysql} WIB (Reason: ${reason || 'Belum dipilih'}, TimeDT: ${timeDt} min, ID: ${res.insertId})`);
-    } else if (pbDowntime && state.activeEvent) {
-      // Ongoing: update DB only if reason, offEngine, or plcDurationMinutes changed
-      const updatedReason = reason || state.activeEvent.reason;
-      const updatedOffEngine = offEngine;
-      const updatedPlcDuration = timeDt;
-
-      const hasChanged =
-        updatedReason !== state.activeEvent.reason ||
-        updatedOffEngine !== state.activeEvent.offEngine ||
-        updatedPlcDuration !== state.activeEvent.plcDurationMinutes;
-
-      if (hasChanged) {
+      console.log(`[HMI-DT] [${machineId}] Downtime ON at ${startMysql} WIB (Reason: ${reason}, TimeDT: ${timeDt} min, ID: ${res.insertId})`);
+    } else if (isDowntimeActive && state.activeEvent) {
+      // Ongoing: jika operator ganti ke jenis downtime lain, tutup event lama & buka event baru
+      if (reason !== state.activeEvent.reason) {
+        const endMysql = formatWibDatetime(receivedAt);
         const actualSec = Math.max(0, Math.round((receivedAt.getTime() - state.activeEvent.startTime.getTime()) / 1000));
+        const finalPlcDuration = timeDt > 0 ? timeDt : state.activeEvent.plcDurationMinutes;
+
         await pool.query(
           `UPDATE downtime_hmi
-           SET reason = ?, off_engine = ?, plc_duration_minutes = ?, actual_duration_seconds = ?
+           SET end_time = ?, plc_duration_minutes = ?, actual_duration_seconds = ?, status = 'COMPLETED'
            WHERE id = ?`,
-          [updatedReason, updatedOffEngine ? 1 : 0, updatedPlcDuration, actualSec, state.activeEvent.id]
+          [endMysql, finalPlcDuration, actualSec, state.activeEvent.id]
         );
+        console.log(`[HMI-DT] [${machineId}] Downtime SWITCHED -> CLOSED ID ${state.activeEvent.id} (${state.activeEvent.reason}, ${actualSec}s)`);
 
-        state.activeEvent.reason = updatedReason;
-        state.activeEvent.offEngine = updatedOffEngine;
-        state.activeEvent.plcDurationMinutes = updatedPlcDuration;
+        const [res] = await pool.query(
+          `INSERT INTO downtime_hmi (machine_id, reason, off_engine, start_time, plc_duration_minutes, actual_duration_seconds, status)
+           VALUES (?, ?, ?, ?, ?, 0, 'ONGOING')`,
+          [machineId, reason, offEngine ? 1 : 0, endMysql, timeDt]
+        );
+        state.activeEvent = {
+          id: res.insertId,
+          startTime: receivedAt,
+          reason,
+          offEngine,
+          plcDurationMinutes: timeDt
+        };
+        console.log(`[HMI-DT] [${machineId}] Downtime ON at ${endMysql} WIB (Reason: ${reason}, TimeDT: ${timeDt} min, ID: ${res.insertId})`);
+      } else {
+        // Jenis downtime sama: update hanya jika offEngine atau plcDurationMinutes berubah
+        const hasChanged =
+          offEngine !== state.activeEvent.offEngine ||
+          timeDt !== state.activeEvent.plcDurationMinutes;
 
-        console.log(`[HMI-DT] [${machineId}] Downtime UPDATED (ID: ${state.activeEvent.id}, Reason: ${updatedReason || 'Belum dipilih'}, TimeDT: ${updatedPlcDuration} min)`);
+        if (hasChanged) {
+          const actualSec = Math.max(0, Math.round((receivedAt.getTime() - state.activeEvent.startTime.getTime()) / 1000));
+          await pool.query(
+            `UPDATE downtime_hmi
+             SET off_engine = ?, plc_duration_minutes = ?, actual_duration_seconds = ?
+             WHERE id = ?`,
+            [offEngine ? 1 : 0, timeDt, actualSec, state.activeEvent.id]
+          );
+
+          state.activeEvent.offEngine = offEngine;
+          state.activeEvent.plcDurationMinutes = timeDt;
+
+          console.log(`[HMI-DT] [${machineId}] Downtime UPDATED (ID: ${state.activeEvent.id}, Reason: ${reason}, TimeDT: ${timeDt} min)`);
+        }
       }
-    } else if (!pbDowntime && state.activeEvent) {
-      // Transition: true -> false (Operator pressed DOWNTIME OFF)
+    } else if (!isDowntimeActive && state.activeEvent) {
+      // Transition: semua jenis downtime kembali false (OFF)
       const endMysql = formatWibDatetime(receivedAt);
       const actualSec = Math.max(0, Math.round((receivedAt.getTime() - state.activeEvent.startTime.getTime()) / 1000));
-      const finalReason = reason || state.activeEvent.reason || null;
+      const finalReason = state.activeEvent.reason;
       const finalOffEngine = (offEngine || state.activeEvent.offEngine) ? 1 : 0;
       const finalPlcDuration = timeDt > 0 ? timeDt : state.activeEvent.plcDurationMinutes;
 
@@ -162,7 +188,7 @@ class HmiDowntimeTracker {
         [endMysql, finalReason, finalOffEngine, finalPlcDuration, actualSec, state.activeEvent.id]
       );
 
-      console.log(`[HMI-DT] [${machineId}] Downtime OFF at ${endMysql} WIB (ID: ${state.activeEvent.id}, Reason: ${finalReason || '-'}, PLC: ${finalPlcDuration} min, Actual: ${actualSec}s)`);
+      console.log(`[HMI-DT] [${machineId}] Downtime OFF at ${endMysql} WIB (ID: ${state.activeEvent.id}, Reason: ${finalReason}, PLC: ${finalPlcDuration} min, Actual: ${actualSec}s)`);
       state.activeEvent = null;
     }
 
